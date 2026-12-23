@@ -20,6 +20,16 @@ def apply_mps_patch():
     """Patch torch.cuda functions for MPS compatibility."""
     import torch as _torch
 
+    # No CUDA runtime on Apple Silicon: page locks succeed as no-ops (unified memory needs none).
+    class _NoCudaRuntime:
+        def cudaHostRegister(self, *args):
+            return 0
+
+        def cudaHostUnregister(self, *args):
+            return 0
+
+    _torch.cuda.cudart = lambda: _NoCudaRuntime()
+
     chip_name = _get_chip_name()
     system_ram_gb = _get_system_memory_gb()
     total_memory_bytes = int(system_ram_gb * 1024 ** 3)
@@ -51,11 +61,14 @@ def apply_mps_patch():
             _torch.cuda._device_props_cache = self
         multi_processor_count = 0
         warp_size = 32
+        L2_cache_size = 16 * 1024 ** 2  # read by mmgp to size MLP chunks
+        shared_memory_per_block_optin = 32 * 1024
+        is_integrated = True
 
     class _DummyEvent:
         def __init__(self, *a, **kw): pass
         def record(self, *a, **kw): pass
-        def elapsed_time(self, *a, **kw): return 0.0
+        def elapsed_time(self, *a, **kw): return 1.0  # non-zero: callers divide by it
         def synchronize(self, *a, **kw): pass
         def query(self): return True
 
@@ -354,7 +367,7 @@ if _is_mps:
     _orig_sdpa = _torch.nn.functional.scaled_dot_product_attention
     _sdpa_call_count = [0]
 
-    def _manual_sdpa_fallback(query, key, value, attn_mask=None, is_causal=False, scale=None):
+    def _manual_sdpa_fallback(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None):
         """Manual attention fallback: matmul + softmax, no Metal SDPA."""
         # query: (B, H, L, D) or (B, L, H, D) after sdpa_kernel wrap
         L = query.size(-2)
@@ -385,7 +398,9 @@ if _is_mps:
         try:
             with _torch.nn.attention.sdpa_kernel([_torch.nn.attention.SDPBackend.MATH]):
                 return _orig_sdpa(*args, **kwargs)
-        except Exception:
+        except Exception as error:
+            if _sdpa_call_count[0] < 4:
+                print(f"[MPS Patch] SDPA failed, using manual attention: {error}")
             # Metal command buffer corruption caught — fall back to manual attention
             # This handles cases where synchronize isn't sufficient (e.g. macOS 26.x bugs)
             return _manual_sdpa_fallback(*args, **kwargs)
